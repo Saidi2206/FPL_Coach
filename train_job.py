@@ -5,6 +5,7 @@
 Reprend les sections 1 à 10 et 15 du notebook, sans rien de personnel (pas de TEAM_ID).
 Sortie : data/latest.pkl (lu par l'API) et data/gw{N}.pkl (archive).
 """
+import os
 import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -51,6 +52,22 @@ P_XGB = dict(learning_rate=0.04, max_depth=5, subsample=0.8, colsample_bytree=0.
              min_child_weight=10, reg_lambda=2.0, n_jobs=-1, random_state=42)
 
 
+HEADERS = {'User-Agent': 'Mozilla/5.0'}
+
+
+def fpl_json(path):
+    """Appel à l'API FPL avec réessais (elle est indisponible pendant les mises à jour d'une GW)."""
+    for i in range(5):
+        try:
+            r = requests.get(f'{API}/{path}', timeout=30, headers=HEADERS)
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            print(f'API FPL {path} : tentative {i+1}/5 échouée ({e})')
+            time.sleep(10)
+    raise RuntimeError('API FPL indisponible, relance plus tard.')
+
+
 # ---------------------------------------------------------------- 1-2. Données
 def load_data():
     past = []
@@ -66,11 +83,11 @@ def load_data():
             print(s, 'échec :', e)
     past = pd.concat(past, ignore_index=True)
 
-    boot = requests.get(f'{API}/bootstrap-static/', timeout=30).json()
+    boot = fpl_json('bootstrap-static/')
     players = pd.DataFrame(boot['elements'])
     teams_live = pd.DataFrame(boot['teams'])
     events = pd.DataFrame(boot['events'])
-    fixtures = pd.DataFrame(requests.get(f'{API}/fixtures/', timeout=30).json())
+    fixtures = pd.DataFrame(fpl_json('fixtures/'))
 
     team_name = dict(zip(teams_live['id'], teams_live['name']))
     players['name'] = players['first_name'] + ' ' + players['second_name']
@@ -82,16 +99,21 @@ def load_data():
     def get_hist(pid):
         for _ in range(4):
             try:
-                r = requests.get(f'{API}/element-summary/{pid}/', timeout=20)
+                r = requests.get(f'{API}/element-summary/{pid}/', timeout=20, headers=HEADERS)
                 if r.status_code == 200:
                     return pd.DataFrame(r.json()['history'])
             except Exception:
                 pass
-            time.sleep(1)
-        return pd.DataFrame()
+            time.sleep(2)
+        return None             # échec (différent d'un joueur sans historique)
 
     with ThreadPoolExecutor(max_workers=8) as ex:
         hists = list(ex.map(get_hist, players['id']))
+
+    failed = sum(h is None for h in hists)
+    if failed > 0.02 * len(hists):      # on garde l'ancien latest.pkl plutôt que de prédire avec des trous
+        raise RuntimeError(f'{failed}/{len(hists)} historiques non récupérés, relance plus tard.')
+    hists = [h for h in hists if h is not None]
 
     # Pour l'API : points par (joueur, GW) et prix de départ (calcul du prix de vente)
     pts_gw, first_value = {}, {}
@@ -259,6 +281,8 @@ def build_horizon_rows(D, hist, tm, tx):
         'deadline': [dl[g] for g in horizon],
     })
 
+    calendar.index.name = 'gw'
+
     # État actuel de chaque joueur / équipe
     h = hist.sort_values(['pkey','kickoff_time']).copy()
     h['full90'] = (h['minutes'] >= 60).astype(float)
@@ -354,7 +378,9 @@ def run():
     )
     OUT_DIR.mkdir(exist_ok=True)
     joblib.dump(art, OUT_DIR / f'gw{next_gw}.pkl')
-    joblib.dump(art, OUT_DIR / 'latest.pkl')
+    tmp = OUT_DIR / 'latest.tmp'
+    joblib.dump(art, tmp)
+    os.replace(tmp, OUT_DIR / 'latest.pkl')      # l'API ne lit jamais un fichier à moitié écrit
     print(f'✅ Sauvegardé data/latest.pkl (GW{next_gw}) en {time.time()-t0:.0f}s')
 
 
