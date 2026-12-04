@@ -1,8 +1,10 @@
-"""API FPL. Lancer depuis le dossier backend/ :  uvicorn app.main:app --reload"""
+"""API FPL. Lancer depuis le dossier backend/ :  uvicorn app.main:app --reload
+
+L'entraînement ne se fait plus ici : GitHub Actions lance train_job.py et publie
+latest.pkl dans la release « data ». L'API le télécharge au démarrage puis toutes les heures.
+"""
 import logging
 import os
-import subprocess
-import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -10,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
+import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -20,50 +23,58 @@ BACKEND = Path(__file__).resolve().parent.parent
 DATA = Path(os.getenv('FPL_DATA', BACKEND / 'data' / 'latest.pkl'))
 ORIGINS = [
     origin.strip()
-    for origin in os.getenv(
-        'CORS_ORIGINS',
-        'http://localhost:4200'
-    ).split(',')
+    for origin in os.getenv('CORS_ORIGINS', 'http://localhost:4200').split(',')
 ]
-AUTO_UPDATE = os.getenv('AUTO_UPDATE', '1') == '1'
-MAX_AGE_H = float(os.getenv('FPL_MAX_AGE_H', '24'))    # relance l'entraînement si les données sont plus vieilles
-CHECK_EVERY_S = 3600                                   # vérification (et nouvel essai après échec) toutes les heures
+DATA_REPO = os.getenv('DATA_REPO')          # ex. "Saidi2206/nom-du-repo" (vide en local)
+GITHUB_TOKEN = os.getenv('GITHUB_TOKEN')    # seulement si le repo est privé
+CHECK_EVERY_S = 3600
 
 log = logging.getLogger('uvicorn.error')
 
 
-def data_age_hours():
-    if not DATA.exists():
-        return float('inf')
-    return (time.time() - DATA.stat().st_mtime) / 3600
+def download_bytes():
+    if not GITHUB_TOKEN:                    # repo public : lien direct
+        url = f'https://github.com/{DATA_REPO}/releases/download/data/latest.pkl'
+        headers = {}
+    else:                                   # repo privé : passage par l'API GitHub
+        auth = {'Authorization': f'Bearer {GITHUB_TOKEN}'}
+        r = requests.get(f'https://api.github.com/repos/{DATA_REPO}/releases/tags/data',
+                         headers=auth, timeout=30)
+        r.raise_for_status()
+        url = next(a['url'] for a in r.json()['assets'] if a['name'] == 'latest.pkl')
+        headers = {**auth, 'Accept': 'application/octet-stream'}
+    r = requests.get(url, headers=headers, timeout=60)
+    r.raise_for_status()
+    return r.content
 
 
-def update_if_stale():
-    """Lance train_job.py dans un processus séparé si les prédictions sont trop vieilles."""
-    if data_age_hours() < MAX_AGE_H:
+def refresh_data():
+    """Remplace data/latest.pkl si la version publiée est différente."""
+    if not DATA_REPO:
         return
-    log.info('Mise à jour FPL : lancement de train_job.py (10 à 20 min)...')
-    r = subprocess.run([sys.executable, 'train_job.py'], cwd=BACKEND,
-                       env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
-    if r.returncode == 0:
-        log.info('Mise à jour FPL terminée.')
-    else:
-        log.error('train_job.py a échoué (code %s), nouvel essai plus tard.', r.returncode)
+    try:
+        content = download_bytes()
+        if DATA.exists() and DATA.read_bytes() == content:
+            return
+        DATA.parent.mkdir(parents=True, exist_ok=True)
+        tmp = DATA.with_suffix('.tmp')
+        tmp.write_bytes(content)
+        os.replace(tmp, DATA)
+        log.info('Nouvelles prédictions FPL téléchargées.')
+    except Exception:
+        log.exception('Téléchargement des prédictions impossible, nouvel essai plus tard.')
 
 
-def auto_update_loop():
+def refresh_loop():
     while True:
-        try:
-            update_if_stale()
-        except Exception:
-            log.exception('Erreur pendant la mise à jour automatique')
         time.sleep(CHECK_EVERY_S)
+        refresh_data()
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    if AUTO_UPDATE:
-        threading.Thread(target=auto_update_loop, daemon=True).start()
+    refresh_data()      # avant de servir : après un réveil Render, on a tout de suite la bonne GW
+    threading.Thread(target=refresh_loop, daemon=True).start()
     yield
 
 
@@ -82,9 +93,9 @@ _lock = threading.Lock()
 
 
 def get_art():
-    """Recharge automatiquement data/latest.pkl dès que train_job.py l'a mis à jour (nouvelle GW)."""
+    """Recharge automatiquement data/latest.pkl dès qu'il change."""
     if not DATA.exists():
-        raise HTTPException(503, 'Aucune prédiction disponible : entraînement en cours ou à lancer.')
+        raise HTTPException(503, 'Aucune prédiction disponible pour le moment.')
     m = DATA.stat().st_mtime
     if m != _state['mtime']:
         with _lock:
@@ -123,8 +134,9 @@ def health():
 def meta():
     art = get_art()
     gw = art['next_gw']
+    updated = art.get('trained_at') or datetime.fromtimestamp(_state['mtime'], timezone.utc).isoformat()
     return to_py({'gw': gw, 'deadline': art['events'].set_index('id')['deadline_time'][gw],
-                  'updated_at': datetime.fromtimestamp(_state['mtime'], timezone.utc).isoformat(),
+                  'updated_at': updated,
                   'calendar': art['calendar'].reset_index().rename(columns={'index': 'gw'}).to_dict('records')})
 
 

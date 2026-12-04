@@ -1,0 +1,35 @@
+name: Mise a jour FPL
+
+on:
+  schedule:
+    - cron: '0 6,18 * * *'   # 2 fois par jour (heure UTC)
+  workflow_dispatch:          # bouton "Run workflow" pour tester
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fpl-data
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'   # la même version que sur Render
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - run: python train_job.py
+
+      - name: Publier latest.pkl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view data >/dev/null 2>&1 || gh release create data --title "Donnees FPL" --notes "Mise a jour automatique"
+          gh release upload data data/latest.pkl --clobber
