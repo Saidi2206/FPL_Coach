@@ -30,6 +30,7 @@ GITHUB_TOKEN = os.getenv('GITHUB_TOKEN')    # seulement si le repo est privé
 CHECK_EVERY_S = 3600
 
 log = logging.getLogger('uvicorn.error')
+_status = {'last_check': 'jamais'}      # résultat du dernier téléchargement, visible sur /api/health
 
 
 def download_bytes():
@@ -51,17 +52,22 @@ def download_bytes():
 def refresh_data():
     """Remplace data/latest.pkl si la version publiée est différente."""
     if not DATA_REPO:
+        _status['last_check'] = 'DATA_REPO absent'
+        log.warning('DATA_REPO absent : aucun téléchargement.')
         return
     try:
         content = download_bytes()
         if DATA.exists() and DATA.read_bytes() == content:
+            _status['last_check'] = 'ok, deja a jour'
             return
         DATA.parent.mkdir(parents=True, exist_ok=True)
         tmp = DATA.with_suffix('.tmp')
         tmp.write_bytes(content)
         os.replace(tmp, DATA)
+        _status['last_check'] = 'ok, telecharge'
         log.info('Nouvelles prédictions FPL téléchargées.')
-    except Exception:
+    except Exception as e:
+        _status['last_check'] = f'erreur : {type(e).__name__} {e}'
         log.exception('Téléchargement des prédictions impossible, nouvel essai plus tard.')
 
 
@@ -127,7 +133,7 @@ def guarded(fn):
 
 @app.get('/api/health')
 def health():
-    return {'ok': True}
+    return {'ok': True, 'data_repo': DATA_REPO, **_status}
 
 
 @app.get('/api/meta')
